@@ -131,6 +131,71 @@ from starlette.routing import Route
 mcp_sse_app = mcp.http_app(transport="sse")
 mcp_http_app = mcp.http_app(transport="http")
 
+async def auto_reconcile_catalog_and_aliases() -> dict:
+    """Refresh upstream catalogs, prune vanished managed models, and re-sync aliases/fallbacks if changed."""
+    await initial_load_models()
+    config_path = get_app_setting("LITELLM_CONFIG", DEFAULT_CONFIG_PATH)
+    if not os.path.exists(config_path):
+        return {"status": "skipped", "reason": "config_missing"}
+
+    with open(config_path, "r") as f:
+        cfg = yaml.safe_load(f) or {}
+
+    all_models = (
+        app_state.get("or_models", [])
+        + app_state.get("vx_models", [])
+        + app_state.get("local_models", [])
+    )
+    available_ids = {m["id"] for m in all_models if isinstance(m, dict) and m.get("id")}
+    if not available_ids:
+        return {"status": "skipped", "reason": "empty_catalog"}
+
+    current_list = cfg.get("model_list") or []
+    kept_ids = []
+    pruned_ids = []
+    for entry in current_list:
+        if not isinstance(entry, dict):
+            continue
+        mid = (entry.get("model_info") or {}).get("id") or (entry.get("litellm_params") or {}).get("model") or ""
+        if not mid:
+            continue
+        if mid in available_ids:
+            kept_ids.append(mid)
+        elif mid.startswith(("openrouter/", "vertex_ai/", "local/", "ollama_chat/", "ollama/")):
+            pruned_ids.append(mid)
+
+    from app.aliases import build_model_group_aliases, build_model_fallbacks
+    old_rs = cfg.get("router_settings") or {}
+    new_aliases = build_model_group_aliases(current_list, existing_aliases=old_rs.get("model_group_alias"))
+    enabled_names = {m.get("model_name") for m in current_list if isinstance(m, dict) and m.get("model_name")}
+    new_fallbacks = build_model_fallbacks(new_aliases, enabled_names)
+
+    changed = bool(pruned_ids) or (new_aliases != (old_rs.get("model_group_alias") or {})) or (new_fallbacks != (old_rs.get("fallbacks") or []))
+    if not changed:
+        return {"status": "unchanged", "pruned": 0}
+
+    res = await sync_models_internal(kept_ids)
+    return {"status": "synced", "pruned": len(pruned_ids), "pruned_ids": pruned_ids, "sync": res}
+
+
+async def periodic_auto_sync():
+    """Background self-management loop: refreshes catalogs, prunes vanished models, and updates aliases."""
+    while True:
+        try:
+            interval_hours = float(get_app_setting("AUTO_SYNC_INTERVAL_HOURS", "6"))
+            if interval_hours <= 0:
+                await asyncio.sleep(3600)
+                continue
+            await asyncio.sleep(max(300, interval_hours * 3600))
+            result = await auto_reconcile_catalog_and_aliases()
+            print(f"Periodic auto-sync result: {result.get('status')} (pruned={result.get('pruned', 0)})")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Error in periodic auto-sync: {e}")
+            await asyncio.sleep(600)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -138,14 +203,21 @@ async def lifespan(app: FastAPI):
     update_vertex_creds_file()
     await initial_load_models()
     
-    # Start periodic health monitor
+    # Start periodic health monitor and self-managing auto-sync loop
     monitor_task = asyncio.create_task(periodic_health_monitor())
+    auto_sync_task = asyncio.create_task(periodic_auto_sync())
     try:
         async with mcp_sse_app.lifespan(app):
             async with mcp_http_app.lifespan(app):
                 yield
     finally:
         monitor_task.cancel()
+        auto_sync_task.cancel()
+        for t in (monitor_task, auto_sync_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(title="LiteLLM Manager", version=APP_VERSION, lifespan=lifespan)
 
@@ -273,6 +345,10 @@ async def sync_opencode():
         except Exception as e:
             return {"status": "error", "message": str(e)}
     return {"status": "error", "message": "Config file not found"}
+
+@app.post("/api/sync/auto")
+async def sync_auto_endpoint():
+    return await auto_reconcile_catalog_and_aliases()
 
 @app.post("/sync")
 async def sync_models_endpoint(request: Request):

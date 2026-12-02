@@ -293,9 +293,10 @@ async def test_sync_preserves_custom_agy_models_and_prunes_removed_from_opencode
 def test_build_model_group_aliases_resolves_clean_family_aliases():
     from app.aliases import build_model_group_aliases
     model_list = [
-        {"model_name": "gemini-3.8-flash", "model_info": {"id": "vertex_ai/gemini-3.8-flash"}},
-        {"model_name": "gemini-3.5-flash-lite", "model_info": {"id": "vertex_ai/gemini-3.5-flash-lite"}},
-        {"model_name": "gemini-4-argon", "model_info": {"id": "vertex_ai/gemini-4-argon"}},
+        {"model_name": "gemini-4-hydrogen", "model_info": {"id": "vertex_ai/gemini-4-hydrogen", "input_cost_per_token": 1.5e-6}},
+        {"model_name": "gemini-4-neon", "model_info": {"id": "vertex_ai/gemini-4-neon", "input_cost_per_token": 3.0e-6}},
+        {"model_name": "gemini-4-carbon", "model_info": {"id": "vertex_ai/gemini-4-carbon", "input_cost_per_token": 4.0e-6}},
+        {"model_name": "gemini-3.5-flash-lite", "model_info": {"id": "vertex_ai/gemini-3.5-flash-lite", "input_cost_per_token": 3.0e-7}},
         {"model_name": "glm-5.3", "model_info": {"id": "openrouter/z-ai/glm-5.3"}},
         {"model_name": "glm-5.3-flash", "model_info": {"id": "openrouter/z-ai/glm-5.3-flash"}},
         {"model_name": "deepseek-v4-pro", "model_info": {"id": "openrouter/deepseek/deepseek-v4-pro"}},
@@ -309,11 +310,12 @@ def test_build_model_group_aliases_resolves_clean_family_aliases():
     ]
     aliases = build_model_group_aliases(model_list)
     assert aliases == {
-        "opencode-default": "gemini-3.8-flash",
-        "flash-latest": "gemini-3.8-flash",
+        "fast": "gemini-4-hydrogen",
+        "regular": "gemini-4-neon",
+        "pro": "gemini-4-carbon",
+        "opencode-default": "gemini-4-hydrogen",
+        "lite": "gemini-3.5-flash-lite",
         "opencode-small": "gemini-3.5-flash-lite",
-        "flash-lite-latest": "gemini-3.5-flash-lite",
-        "argon": "gemini-4-argon",
         "glm": "glm-5.3",
         "glm-flash": "glm-5.3-flash",
         "deepseek-pro": "deepseek-v4-pro",
@@ -325,6 +327,17 @@ def test_build_model_group_aliases_resolves_clean_family_aliases():
         "hy3": "hy3",
         "jev-router": "jev-router",
     }
+
+    # Future unknown Google codenames auto-tier by input_cost_per_token
+    future_models = [
+        {"model_name": "gemini-5-xenon", "model_info": {"id": "vertex_ai/gemini-5-xenon", "input_cost_per_token": 5.0e-6}},
+        {"model_name": "gemini-5-lithium", "model_info": {"id": "vertex_ai/gemini-5-lithium", "input_cost_per_token": 1.0e-6}},
+        {"model_name": "gemini-5-boron", "model_info": {"id": "vertex_ai/gemini-5-boron", "input_cost_per_token": 2.5e-6}},
+    ]
+    future_aliases = build_model_group_aliases(future_models)
+    assert future_aliases["fast"] == "gemini-5-lithium"
+    assert future_aliases["regular"] == "gemini-5-boron"
+    assert future_aliases["pro"] == "gemini-5-xenon"
 
 
 @pytest.mark.asyncio
