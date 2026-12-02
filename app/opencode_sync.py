@@ -74,9 +74,15 @@ def normalize_opencode_v2_config(
             "limit": limit_dict
         }
 
+    # If OpenCode v2 dynamic modelsDiscovery is enabled on litellm, do not overwrite static models map
+    models_discovery = (providers["litellm"].get("settings") or {}).get("modelsDiscovery")
+    discovery_enabled = isinstance(models_discovery, dict) and bool(models_discovery.get("enabled"))
+
     existing_oc_models = dict(providers["litellm"].get("models", {}))
 
-    if model_group_alias and isinstance(model_group_alias, dict):
+    if discovery_enabled:
+        providers["litellm"].pop("models", None)
+    elif model_group_alias and isinstance(model_group_alias, dict):
         # Data-driven alias sync: export aliases defined in LiteLLM router_settings.model_group_alias
         alias_models = {}
         for reserved in ("opencode-default", "opencode-small"):
@@ -138,8 +144,11 @@ def normalize_opencode_v2_config(
             plugins.append(norm_plugin)
 
         enabled_providers = content.get("enabled_providers")
-        if isinstance(enabled_providers, list) and "google-agy" not in enabled_providers:
-            enabled_providers.append("google-agy")
+        if isinstance(enabled_providers, list):
+            if "google-agy" in enabled_providers:
+                enabled_providers.remove("google-agy")
+            if "google-agy-acp" not in enabled_providers:
+                enabled_providers.append("google-agy-acp")
 
     return content
 

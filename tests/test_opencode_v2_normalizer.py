@@ -55,7 +55,27 @@ def test_normalize_migrates_v1_keys():
     assert "plugin" not in res
     assert "some-plugin" in res["plugins"]
     assert "C:/plugins/opencode-agy-auth" in res["plugins"]
-    assert "google-agy" in res["enabled_providers"]
+    assert "google-agy-acp" in res["enabled_providers"]
+    assert "google-agy" not in res["enabled_providers"]
+
+
+def test_normalize_respects_models_discovery_enabled():
+    existing = {
+        "providers": {
+            "litellm": {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": "http://10.0.0.10:8448/v1",
+                    "modelsDiscovery": {"enabled": True},
+                },
+                "models": {"stale-static": {"name": "stale-static"}},
+            }
+        }
+    }
+    models = [{"model_name": "gemini-4-hydrogen", "model_info": {"max_input_tokens": 1000000}}]
+    res = normalize_opencode_v2_config(existing, models, model_group_alias={"fast": "gemini-4-hydrogen"})
+    assert "models" not in res["providers"]["litellm"]
+    assert res["providers"]["litellm"]["settings"]["modelsDiscovery"]["enabled"] is True
 
 def test_normalize_preserves_custom_model_settings_and_ignores_wildcards():
     existing = {

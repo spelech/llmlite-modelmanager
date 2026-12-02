@@ -179,8 +179,8 @@ def test_export_remote_opencode_config_merge_and_atomic_write():
         assert "plugin" not in updated_data
         assert "C:/Users/test/repos/opencode-agy-auth" in updated_data["plugins"]
 
-        # 4. google-agy in enabled_providers
-        assert "google-agy" in updated_data["enabled_providers"]
+        # 4. google-agy-acp in enabled_providers
+        assert "google-agy-acp" in updated_data["enabled_providers"]
 
 def test_test_remote_opencode_connection_multi_host():
     mock_client = MagicMock()
