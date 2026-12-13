@@ -2,6 +2,7 @@ import httpx
 import os
 import time
 from typing import Dict, List, Optional
+from app.config import get_app_setting
 from app.database import get_setting
 
 DEFAULT_APPRISE_URL = "http://apprise:8000/notify/system"
@@ -240,8 +241,9 @@ async def notify_vertex_budget_exceeded(
             model_lines.append(f"• `{m_name}`: ${m_spend:.2f} ({m_reqs} reqs)")
     top_models_str = "\n".join(model_lines) if model_lines else ""
 
-    proj = billing_info.get("project_id", "poised-receiver-492017-j6") if billing_info else "poised-receiver-492017-j6"
-    acct = billing_info.get("billing_account_id", "0158E6-19F950-6A6D66") if billing_info else "0158E6-19F950-6A6D66"
+    default_proj = get_app_setting("VERTEX_PROJECT") or "unknown"
+    proj = billing_info.get("project_id", default_proj) if billing_info else default_proj
+    acct = billing_info.get("billing_account_id", "unknown") if billing_info else "unknown"
 
     body = (
         f"**Google Vertex AI Monthly Budget Alert**\n\n"

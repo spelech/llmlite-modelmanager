@@ -157,6 +157,111 @@ async def fetch_vertex_spend(database_url: Optional[str] = None) -> Dict[str, An
     }
 
 
+def _bq_cell(row: Dict[str, Any], idx: int, default: Any = None) -> Any:
+    fields = row.get("f", [])
+    if idx >= len(fields):
+        return default
+    val = fields[idx].get("v")
+    return default if val is None else val
+
+
+async def fetch_bigquery_billing_summary(billing_account_id: Optional[str] = None) -> Dict[str, Any]:
+    """Query GCP BigQuery billing export for true gross cost, discounts, credits, and net spend."""
+    token = get_google_access_token()
+    project = get_app_setting("VERTEX_PROJECT")
+    dataset = get_app_setting("GCP_BILLING_BQ_DATASET", "Billing")
+    if not token or not project or not billing_account_id:
+        return {"status": "unavailable", "message": "Missing Google token, VERTEX_PROJECT, or billing_account_id"}
+
+    table_suffix = billing_account_id.replace("-", "_")
+    table_fqn = f"`{project}.{dataset}.gcp_billing_export_v1_{table_suffix}`"
+    credit_cap_raw = get_app_setting("GCP_MONTHLY_CREDIT_CAP", "40.0")
+    try:
+        credit_cap = float(credit_cap_raw)
+    except (ValueError, TypeError):
+        credit_cap = 40.0
+
+    monthly_sql = f"""
+    SELECT
+      invoice.month AS invoice_month,
+      ROUND(SUM(cost), 4) AS gross_cost,
+      ROUND(SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type = 'DISCOUNT'), 0)), 4) AS discount_credits,
+      ROUND(SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type = 'PROMOTION'), 0)), 4) AS promotion_credits,
+      ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 4) AS net_cost
+    FROM {table_fqn}
+    WHERE invoice.month IN (
+      FORMAT_TIMESTAMP('%Y%m', CURRENT_TIMESTAMP()),
+      FORMAT_TIMESTAMP('%Y%m', TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 31 DAY))
+    )
+    GROUP BY invoice_month
+    ORDER BY invoice_month DESC
+    """
+
+    promo_sql = f"""
+    SELECT
+      c.name AS credit_name,
+      ROUND(SUM(c.amount), 4) AS used_usd,
+      CAST(MIN(DATE(usage_start_time)) AS STRING) AS first_used,
+      CAST(MAX(DATE(usage_end_time)) AS STRING) AS last_used
+    FROM {table_fqn}, UNNEST(credits) c
+    WHERE c.type = 'PROMOTION'
+      AND usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 45 DAY)
+    GROUP BY credit_name
+    ORDER BY last_used DESC
+    LIMIT 1
+    """
+
+    url = f"https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            m_resp = await client.post(url, headers=headers, json={"query": monthly_sql, "useLegacySql": False})
+            if m_resp.status_code != 200:
+                msg = m_resp.json().get("error", {}).get("message", "BigQuery query failed")
+                return {"status": "error", "status_code": m_resp.status_code, "message": msg}
+
+            p_resp = await client.post(url, headers=headers, json={"query": promo_sql, "useLegacySql": False})
+            months: Dict[str, Dict[str, float]] = {}
+            for row in m_resp.json().get("rows", []):
+                inv_month = str(_bq_cell(row, 0, ""))
+                months[inv_month] = {
+                    "gross_cost": round(float(_bq_cell(row, 1, 0.0)), 4),
+                    "discount_credits": round(float(_bq_cell(row, 2, 0.0)), 4),
+                    "promotion_credits": round(float(_bq_cell(row, 3, 0.0)), 4),
+                    "net_cost": round(float(_bq_cell(row, 4, 0.0)), 4),
+                }
+
+            sorted_months = sorted(months.keys(), reverse=True)
+            current_m = months.get(sorted_months[0], {"gross_cost": 0.0, "discount_credits": 0.0, "promotion_credits": 0.0, "net_cost": 0.0}) if sorted_months else {"gross_cost": 0.0, "discount_credits": 0.0, "promotion_credits": 0.0, "net_cost": 0.0}
+            prev_m = months.get(sorted_months[1], {"gross_cost": 0.0, "discount_credits": 0.0, "promotion_credits": 0.0, "net_cost": 0.0}) if len(sorted_months) > 1 else {"gross_cost": 0.0, "discount_credits": 0.0, "promotion_credits": 0.0, "net_cost": 0.0}
+
+            active_promo: Optional[Dict[str, Any]] = None
+            if p_resp.status_code == 200:
+                p_rows = p_resp.json().get("rows", [])
+                if p_rows:
+                    used = abs(round(float(_bq_cell(p_rows[0], 1, 0.0)), 4))
+                    active_promo = {
+                        "credit_name": _bq_cell(p_rows[0], 0, ""),
+                        "used_usd": used,
+                        "cap_usd": credit_cap,
+                        "estimated_remaining_usd": round(max(0.0, credit_cap - used), 4),
+                        "first_used": _bq_cell(p_rows[0], 2, ""),
+                        "last_used": _bq_cell(p_rows[0], 3, ""),
+                    }
+
+            return {
+                "status": "success",
+                "source": "bigquery",
+                "table": f"{project}.{dataset}.gcp_billing_export_v1_{table_suffix}",
+                "current_month": current_m,
+                "previous_month": prev_m,
+                "active_promo_cycle": active_promo,
+            }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 async def check_vertex_budget(notify: bool = True, budget: Optional[float] = None) -> Dict[str, Any]:
     """Evaluate Vertex AI month-to-date spend against budget threshold and trigger alert with cooldown."""
     alert_enabled_str = await get_setting("VERTEX_BUDGET_ALERT_ENABLED", "true")
@@ -172,18 +277,26 @@ async def check_vertex_budget(notify: bool = True, budget: Optional[float] = Non
 
     billing_info = await fetch_google_billing_info()
     spend_info = await fetch_vertex_spend()
+    bq_actuals = await fetch_bigquery_billing_summary(billing_info.get("billing_account_id"))
 
     current_month_spend = spend_info.get("current_month_spend", 0.0)
-    percent_used = round((current_month_spend / budget_val * 100), 1) if budget_val > 0 else 0.0
-    is_over_budget = current_month_spend >= budget_val
+    effective_spend = (
+        bq_actuals["current_month"]["net_cost"]
+        if bq_actuals.get("status") == "success"
+        else current_month_spend
+    )
+    percent_used = round((effective_spend / budget_val * 100), 1) if budget_val > 0 else 0.0
+    is_over_budget = effective_spend >= budget_val
     billing_enabled = billing_info.get("billing_enabled", True) if billing_info.get("status") == "success" else True
 
     result = {
         "status": "success",
         "gcp_billing": billing_info,
         "vertex_spend": spend_info,
+        "gcp_actuals": bq_actuals,
         "monthly_budget": budget_val,
         "current_month_spend": current_month_spend,
+        "net_month_spend": effective_spend,
         "percent_used": percent_used,
         "is_over_budget": is_over_budget,
         "billing_enabled": billing_enabled
@@ -217,12 +330,12 @@ async def check_vertex_budget(notify: bool = True, budget: Optional[float] = Non
 
         current_time = time.time()
         # Cooldown: 24h OR spend increased by >= $2.00 since last alert
-        should_alert = (current_time - last_time > 86400) or (current_month_spend - last_spend >= 2.0) or (last_time == 0.0)
+        should_alert = (current_time - last_time > 86400) or (effective_spend - last_spend >= 2.0) or (last_time == 0.0)
 
         if should_alert:
             from app.notifications import notify_vertex_budget_exceeded
             alert_res = await notify_vertex_budget_exceeded(
-                spend=current_month_spend,
+                spend=effective_spend,
                 budget=budget_val,
                 top_models=spend_info.get("top_models", []),
                 billing_info=billing_info
@@ -230,7 +343,7 @@ async def check_vertex_budget(notify: bool = True, budget: Optional[float] = Non
             result["budget_notification"] = alert_res
             if alert_res.get("status") == "success":
                 await set_setting("LAST_VERTEX_ALERT_TIME", str(current_time))
-                await set_setting("LAST_VERTEX_ALERT_SPEND", str(current_month_spend))
+                await set_setting("LAST_VERTEX_ALERT_SPEND", str(effective_spend))
         else:
             result["budget_notification"] = {"status": "skipped", "message": "Alert cooldown active"}
 
