@@ -29,6 +29,7 @@ FALLBACK_PRICING = {
     "gemini-embedding": {"prompt_1m": 0.20, "completion_1m": 0.0},
     "gemini-embedding-001": {"prompt_1m": 0.20, "completion_1m": 0.0},
     "gemini-embedding-2": {"prompt_1m": 0.20, "completion_1m": 0.0},
+    "gemini-decision-2": {"prompt_1m": 0.10, "completion_1m": 0.0},
 }
 
 # Technical specification defaults for Gemini models
@@ -48,6 +49,7 @@ GEMINI_SPECS = {
     "gemini-2.0-flash-exp": {"ctx": 1000000, "out": 65536},
     "gemini-1.5-flash": {"ctx": 1000000, "out": 8192},
     "gemini-1.5-pro": {"ctx": 2000000, "out": 8192},
+    "gemini-decision-2": {"ctx": 262144, "out": 0},
 }
 
 def extract_capabilities(
@@ -108,7 +110,56 @@ def extract_capabilities(
 
     is_gemini = "gemini" in mid_low or "gemini" in desc_low
     is_imagen = "imagen" in mid_low or "imagen" in desc_low
+    is_veo = "veo" in mid_low
+    is_lyria = "lyria" in mid_low
+    is_chirp = "chirp" in mid_low
     is_embedding = "embedding" in mid_low or "embed" in desc_low or (supported_methods and "embedContent" in supported_methods and len(supported_methods) == 1)
+    is_decision = "decision" in mid_low or (supported_methods is not None and "decide" in supported_methods)
+
+    if is_veo:
+        return {
+            "text_in": True,
+            "text_out": False,
+            "image_in": True,
+            "image_out": False,
+            "audio_in": False,
+            "audio_out": True,
+            "video_in": True,
+            "video_out": True,
+            "pdf_in": False,
+            "function_calling": False,
+            "streaming": False,
+        }
+
+    if is_lyria:
+        return {
+            "text_in": True,
+            "text_out": False,
+            "image_in": False,
+            "image_out": False,
+            "audio_in": False,
+            "audio_out": True,
+            "video_in": False,
+            "video_out": False,
+            "pdf_in": False,
+            "function_calling": False,
+            "streaming": False,
+        }
+
+    if is_chirp:
+        return {
+            "text_in": False,
+            "text_out": True,
+            "image_in": False,
+            "image_out": False,
+            "audio_in": True,
+            "audio_out": False,
+            "video_in": False,
+            "video_out": False,
+            "pdf_in": False,
+            "function_calling": False,
+            "streaming": True,
+        }
 
     if is_imagen:
         return {
@@ -138,6 +189,21 @@ def extract_capabilities(
             "pdf_in": False,
             "function_calling": False,
             "streaming": False
+        }
+
+    if is_decision:
+        return {
+            "text_in": True,
+            "text_out": False,
+            "image_in": True,
+            "image_out": False,
+            "audio_in": True,
+            "audio_out": False,
+            "video_in": True,
+            "video_out": False,
+            "pdf_in": True,
+            "function_calling": False,
+            "streaming": False,
         }
 
     if is_gemini:

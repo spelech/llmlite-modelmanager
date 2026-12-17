@@ -73,7 +73,7 @@ def build_model_group_aliases(
                 mid_low.startswith("vertex_ai/gemini-")
                 and not any(
                     x in mid_low
-                    for x in ("-lite", "-image", "-tts", "-live", "-omni", "-embedding", "nano-banana")
+                    for x in ("-lite", "-image", "-tts", "-live", "-omni", "-embedding", "-decision", "nano-banana")
                 )
             ):
                 vertex_text_entries.append((m_name, mid_low, m))
