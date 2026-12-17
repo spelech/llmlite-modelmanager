@@ -69,7 +69,7 @@ async def fetch_vertex_billing_skus() -> Dict[str, Dict]:
         "High Priority", "Priority", "Provisioned", "Commitment", "Reserved",
         "Batch", "Off-Peak", "Offpeak", "Flex", "Deferred",
         "Caching", "Cached", "Cache", "Tuned", "(Long)",
-        "Regional", "Cyber", "CodeMender", "Live",
+        "Regional",
     ]
     try:
         base_url = "https://cloudbilling.googleapis.com/v1/services/C7E2-9256-1C43/skus?pageSize=5000"
@@ -96,10 +96,11 @@ async def fetch_vertex_billing_skus() -> Dict[str, Dict]:
             if any(x in desc for x in exclude_terms):
                 continue
             is_embedding = "Embedding" in desc
-            if not is_embedding and "Text" not in desc:
+            is_decision = "Decision" in desc
+            if not is_embedding and not is_decision and "Text" not in desc:
                 continue
 
-            name_parts = desc.split(" - ")[0].split(" GA ")[0].strip()
+            name_parts = desc.split(" - ")[0].split(" GA ")[0].split(" Global")[0].strip()
             model_key = name_parts.lower().replace(" ", "-")
 
             if model_key not in pricing_map:
@@ -111,7 +112,7 @@ async def fetch_vertex_billing_skus() -> Dict[str, Dict]:
             rate = tiered_rates[-1].get("unitPrice", {})
             price_usd = float(rate.get("units", 0)) + (float(rate.get("nanos", 0)) / 1e9)
 
-            if "Input" in desc or is_embedding:
+            if "Input" in desc or is_embedding or is_decision:
                 pricing_map[model_key]["prompt_1m"] = price_usd * 1_000_000
             elif "Output" in desc:
                 pricing_map[model_key]["completion_1m"] = price_usd * 1_000_000
@@ -134,34 +135,40 @@ async def fetch_vertex_publisher_models() -> List[Dict[str, Any]]:
             raise FileNotFoundError(f"Credentials not found at {creds_path}")
 
         creds = service_account.Credentials.from_service_account_file(creds_path, scopes=scopes)
-        client = genai.Client(
-            vertexai=True,
-            project=get_app_setting("VERTEX_PROJECT"),
-            location=get_app_setting("VERTEX_LOCATION", DEFAULT_LOCATION),
-            credentials=creds
-        )
+        project = get_app_setting("VERTEX_PROJECT")
+        primary_location = get_app_setting("VERTEX_LOCATION", DEFAULT_LOCATION)
+        locations = [primary_location] if primary_location == "us-central1" else [primary_location, "us-central1"]
 
+        allowed_families = ("gemini", "imagen", "gemma", "veo", "lyria", "chirp", "embedding")
         discovered = []
-        # Pre-seed canonical batch-safe embedding model (Google GenAI SDK models.list() omits publishers/google/models/gemini-embedding-001)
-        discovered.append({
-            "id": "gemini-embedding-001",
-            "name": "Gemini Embedding 001",
-            "description": "Vertex AI batch-safe OpenAI-compatible text embedding model (batchEmbedContents)",
-            "input_token_limit": 1000000,
-            "output_token_limit": 65536,
-            "supported_methods": ["embedContent"]
-        })
-        for model in client.models.list():
-            mid = model.name.split("/")[-1]
-            if "gemini" in mid.lower() or "imagen" in mid.lower():
-                discovered.append({
-                    "id": mid,
-                    "name": getattr(model, "display_name", None) or mid.replace("-", " ").title(),
-                    "description": getattr(model, "description", "") or "",
-                    "input_token_limit": getattr(model, "input_token_limit", None),
-                    "output_token_limit": getattr(model, "output_token_limit", None),
-                    "supported_methods": getattr(model, "supported_generation_methods", []) or []
-                })
+        seen_ids = set()
+
+        for loc in locations:
+            try:
+                client = genai.Client(
+                    vertexai=True,
+                    project=project,
+                    location=loc,
+                    credentials=creds
+                )
+                for model in client.models.list():
+                    mid = model.name.split("/")[-1]
+                    mid_low = mid.lower()
+                    if mid in seen_ids or mid_low.endswith("-info"):
+                        continue
+                    if any(fam in mid_low for fam in allowed_families):
+                        seen_ids.add(mid)
+                        discovered.append({
+                            "id": mid,
+                            "name": getattr(model, "display_name", None) or mid.replace("-", " ").title(),
+                            "description": getattr(model, "description", "") or "",
+                            "input_token_limit": getattr(model, "input_token_limit", None),
+                            "output_token_limit": getattr(model, "output_token_limit", None),
+                            "supported_methods": getattr(model, "supported_generation_methods", []) or []
+                        })
+            except Exception as loc_err:
+                print(f"GenAI SDK Discovery Error for {loc}: {loc_err}")
+
         if discovered:
             return discovered
     except Exception as e:
@@ -182,6 +189,20 @@ async def verify_and_cache_vertex_models():
 
     discovered_models = await fetch_vertex_publisher_models()
     pricing_map = await fetch_vertex_billing_skus()
+
+    # Ensure any Gemini Decision models present in Cloud Billing SKUs are also included even if omitted by models.list()
+    discovered_ids = {m["id"] for m in discovered_models}
+    for sku_key in pricing_map:
+        if sku_key.startswith("gemini-decision-") and sku_key not in discovered_ids:
+            discovered_models.append({
+                "id": sku_key,
+                "name": sku_key.replace("-", " ").title(),
+                "description": "Vertex AI multimodal decision & classification model (Decisions API)",
+                "input_token_limit": 262144,
+                "output_token_limit": 0,
+                "supported_methods": ["decide"],
+            })
+            discovered_ids.add(sku_key)
 
     models = []
     seen_ids = set()
